@@ -344,9 +344,21 @@ class PaddleOCRScanner:
             self.tts.play_scan_start(); self.tts.speak("Escaneo dinámico activado.")
             threading.Thread(target=self._dynamic_scan_loop, daemon=True).start()
 
+    def _speak_with_optional_translate(self, text: str) -> None:
+        if self.config.get("translate_enabled"):
+            text = translator_instance.translate(
+                text,
+                self.config.get("translate_from", "en"),
+                self.config.get("translate_to", "es"),
+                translate_type=self.config.get("translate_type", "disabled"),
+                service=self.config.get("translate_service", "google"),
+                swap=self.config.get("translate_swap", False),
+            )
+        self.tts.speak(text, interrupt=self.config.get("dynamic_interrupt", False))
+
     def _dynamic_scan_loop(self):
         prev_text = ""
-        prev_elements_texts = set()
+        prev_elements_texts: set[str] = set()
         prev_small_img = None
         wgc_session = PersistentWGCCapture(monitor_index=1)
         wgc_active = wgc_session.start() if self.config.get("dynamic_target") != "window" else False
@@ -359,122 +371,62 @@ class PaddleOCRScanner:
                         img, ox, oy = capture_active_window()
                     else:
                         frame = wgc_session.get_frame() if wgc_active else None
-                        if frame is not None and not is_black_frame(frame):
-                            img, ox, oy = frame, 0, 0
-                        else:
-                            img, ox, oy = capture_screen()
-                    
+                        img, ox, oy = (frame, 0, 0) if (frame is not None and not is_black_frame(frame)) else capture_screen()
+
                     if is_black_frame(img):
                         time.sleep(1.0)
                         continue
 
                     img, ox, oy = self._apply_crops(img, ox, oy)
-
-                    # Atajo rápido: Comparación visual de píxeles activos en grises con OpenCV
                     sens_val = int(self.config.get("dynamic_sensitivity", 50))
-                    
-                    # OPTIMIZACIÓN: Miniatura rápida usando INTER_NEAREST y extracción de canal verde en memoria
-                    small_img = cv2.resize(img, (128, 128), interpolation=cv2.INTER_NEAREST)
-                    small_gray = small_img[:, :, 1]
-                    
+                    small_gray = cv2.resize(img, (128, 128), interpolation=cv2.INTER_NEAREST)[:, :, 1]
                     level_key = min(DYNAMIC_LEVELS.keys(), key=lambda k: abs(k - sens_val))
                     min_len, threshold, pixel_threshold = DYNAMIC_LEVELS[level_key]
 
                     roi_box = None
                     if prev_small_img is not None:
-                        # Calculamos diferencia absoluta en escala de grises
-                        diff = cv2.absdiff(small_gray, prev_small_img)
-                        mask = diff > 15
-                        # Contamos cuántos píxeles cambiaron su brillo en más de 15 unidades
-                        changed_pixels = int(np.count_nonzero(mask))
-                        
-                        if changed_pixels < pixel_threshold:
-                            elapsed = time.time() - loop_start
-                            remaining = max(0.1, float(self.config.get("dynamic_interval", 1.0)) - elapsed)
-                            time.sleep(remaining)
+                        mask = cv2.absdiff(small_gray, prev_small_img) > 15
+                        if int(np.count_nonzero(mask)) < pixel_threshold:
+                            time.sleep(max(0.1, float(self.config.get("dynamic_interval", 1.0)) - (time.time() - loop_start)))
                             continue
-
                         if self.config.get("dynamic_diff_mode", False):
                             ys, xs = np.nonzero(mask)
                             if ys.size > 0:
                                 h_img, w_img = img.shape[:2]
-                                rx1 = max(0, int(xs.min() * w_img / 128) - 48)
-                                ry1 = max(0, int(ys.min() * h_img / 128) - 32)
-                                rx2 = min(w_img, int((xs.max() + 1) * w_img / 128) + 48)
-                                ry2 = min(h_img, int((ys.max() + 1) * h_img / 128) + 32)
+                                rx1, ry1 = max(0, int(xs.min() * w_img / 128) - 48), max(0, int(ys.min() * h_img / 128) - 32)
+                                rx2, ry2 = min(w_img, int((xs.max() + 1) * w_img / 128) + 48), min(h_img, int((ys.max() + 1) * h_img / 128) + 32)
                                 if (rx2 - rx1) * (ry2 - ry1) < 0.6 * (w_img * h_img):
                                     roi_box = (rx1, ry1, rx2, ry2)
-                    
+
                     prev_small_img = small_gray
 
+                    with self._scan_lock:
+                        elements = self.ocr.scan_image(img[roi_box[1]:roi_box[3], roi_box[0]:roi_box[2]] if roi_box else img)
                     if roi_box is not None:
-                        rx1, ry1, rx2, ry2 = roi_box
-                        with self._scan_lock:
-                            elements = self.ocr.scan_image(img[ry1:ry2, rx1:rx2])
+                        rx1, ry1, _, _ = roi_box
                         for el in elements:
-                            el.x += rx1
-                            el.y += ry1
-                            el.center_x += rx1
-                            el.center_y += ry1
+                            el.x += rx1; el.y += ry1; el.center_x += rx1; el.center_y += ry1
                             el.bbox = [[p[0] + rx1, p[1] + ry1] for p in el.bbox]
-                    else:
-                        with self._scan_lock: elements = self.ocr.scan_image(img)
+
                     self._last_elements = elements
                     elements = self.shadow.filter_elements(elements)
+                    texts = [e.text.strip() for e in elements if len(e.text.strip()) >= min_len]
 
                     if self.config.get("dynamic_diff_mode", False):
-                        # Modo Diferencial: memoria acumulativa
-                        current_texts = [e.text.strip() for e in elements if len(e.text.strip()) >= min_len]
-                        new_texts = []
-                        
-                        for txt in current_texts:
-                            is_present = False
-                            # Comparamos contra lo que hay ACTUALMENTE en pantalla
-                            for seen in prev_elements_texts:
-                                if SequenceMatcher(None, txt.lower(), seen.lower()).ratio() >= threshold:
-                                    is_present = True; break
-                            
-                            if not is_present:
-                                new_texts.append(txt)
-                        
-                        # Actualizamos la memoria: Solo lo que está presente AHORA
-                        prev_elements_texts = set(current_texts)
-                        
+                        new_texts = [t for t in texts if not any(SequenceMatcher(None, t.lower(), s.lower()).ratio() >= threshold for s in prev_elements_texts)]
+                        prev_elements_texts = set(texts)
                         if new_texts:
-                            new_text = " ".join(new_texts)
-                            if self.config.get("translate_enabled"):
-                                from_code = self.config.get("translate_from", "en")
-                                to_code = self.config.get("translate_to", "es")
-                                new_text = translator_instance.translate(
-                                    new_text, from_code, to_code, 
-                                    translate_type=self.config.get("translate_type", "disabled"),
-                                    service=self.config.get("translate_service", "google"),
-                                    swap=self.config.get("translate_swap", False)
-                                )
-                            self.tts.speak(new_text, interrupt=self.config.get("dynamic_interrupt", False))
+                            self._speak_with_optional_translate(" ".join(new_texts))
                     else:
-                        # Modo clásico: se resetea la memoria diferencial para que no interfiera
                         prev_elements_texts.clear()
-                        filtered_elements = [e for e in elements if len(e.text.strip()) >= min_len]
-                        full_text = " ".join([e.text for e in filtered_elements]).strip()
+                        full_text = " ".join(texts)
                         if full_text and SequenceMatcher(None, prev_text, full_text).ratio() < threshold:
                             prev_text = full_text
-                            if self.config.get("translate_enabled"):
-                                from_code = self.config.get("translate_from", "en")
-                                to_code = self.config.get("translate_to", "es")
-                                full_text = translator_instance.translate(
-                                    full_text, from_code, to_code, 
-                                    translate_type=self.config.get("translate_type", "disabled"),
-                                    service=self.config.get("translate_service", "google"),
-                                    swap=self.config.get("translate_swap", False)
-                                )
-                            self.tts.speak(full_text, interrupt=self.config.get("dynamic_interrupt", False))
-                except Exception as e: logger.error(f"Error dinámico: {e}")
-            
-                # Sleep compensado: descuenta el tiempo que tardó el procesamiento
-                elapsed = time.time() - loop_start
-                remaining = max(0, float(self.config.get("dynamic_interval", 1.0)) - elapsed)
-                time.sleep(remaining)
+                            self._speak_with_optional_translate(full_text)
+                except Exception as e:
+                    logger.error(f"Error dinámico: {e}")
+
+                time.sleep(max(0, float(self.config.get("dynamic_interval", 1.0)) - (time.time() - loop_start)))
         finally:
             wgc_session.stop()
 

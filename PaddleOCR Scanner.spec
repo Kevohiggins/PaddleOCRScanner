@@ -2,7 +2,7 @@
 import os
 import sys
 import glob
-from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_all
 
 # --- CONFIGURACIÓN DE RUTAS ---
 # Usamos sys.prefix para detectar de forma dinámica y universal tu entorno virtual activo
@@ -25,6 +25,17 @@ datas += collect_data_files('sentencepiece')
 # OpenVINO necesita sus librerías dinámicas para la aceleración por hardware
 binaries = collect_dynamic_libs('openvino')
 binaries += collect_dynamic_libs('windows_capture')
+
+cv2_datas, cv2_binaries, cv2_hiddenimports = collect_all('cv2')
+datas += cv2_datas
+binaries += cv2_binaries
+
+cv2_dir = os.path.join(VENV_SP, 'cv2')
+if os.path.exists(cv2_dir):
+    for f in glob.glob(os.path.join(cv2_dir, '*.py')):
+        datas.append((f, 'cv2'))
+    for f in glob.glob(os.path.join(cv2_dir, '*.dll')) + glob.glob(os.path.join(cv2_dir, '*.pyd')):
+        binaries.append((f, 'cv2'))
 
 # CTranslate2 (Motor de Traducción): 
 # Necesitamos copiar sus DLLs manualmente a su carpeta interna para que Python las encuentre
@@ -61,7 +72,7 @@ a = Analysis(
         'openpyxl',             # Requisito de pandas para Excel
         'bs4',                  # BeautifulSoup para parsear tablas
         'windows_capture',      # Windows Graphics Capture (WGC)
-    ],
+    ] + cv2_hiddenimports,
     # runtime_hook gestiona las rutas de las DLLs cuando el EXE se está ejecutando
     runtime_hooks=['runtime_hook_openvino.py'],
     excludes=[
@@ -84,7 +95,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='PaddleOCR Scanner',
+    name='PaddleOCRScanner',
     debug=False,               # Poner en True solo para ver errores de consola
     bootloader_ignore_signals=False,
     strip=False,
@@ -96,6 +107,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    uac_admin=True,
 )
 
 # 5. RECOLECCIÓN FINAL (Carpeta DIST)
@@ -107,5 +119,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name='PaddleOCR Scanner',
+    name='PaddleOCRScanner',
 )

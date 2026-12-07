@@ -52,117 +52,56 @@ class OCREngine:
         Soporta múltiples idiomas (v5) y aceleración por hardware.
         """
         from rapidocr_openvino import RapidOCR
+        import ctypes
+        import sys
 
-        device = self.config.get("openvino_device", "AUTO")
-        # Fallback para configuraciones viejas
+        device = self.config.get("openvino_device", "GPU" if self.config.get("use_gpu") else "AUTO" if "openvino_device" not in self.config and "use_gpu" in self.config else "AUTO")
         if "openvino_device" not in self.config and "use_gpu" in self.config:
             device = "GPU" if self.config["use_gpu"] else "CPU"
-        
-        # Obtener idioma configurado (default: latin)
+
         lang = self.config.get("ocr_language", "latin")
-        
-        # Mapeo de idioma a carpeta de modelo y versión
         lang_map = {
-            "latin": {"folder": "latin", "ver": 5},
-            "japanese": {"folder": "chinese", "ver": 5},
-            "chinese": {"folder": "chinese", "ver": 5},
-            "korean": {"folder": "korean", "ver": 5},
-            "cyrillic": {"folder": "cyrillic", "ver": 5},
-            "thai": {"folder": "thai", "ver": 5},
-            "arabic": {"folder": "arabic", "ver": 3},
-            "hindi": {"folder": "hindi", "ver": 3},
+            "latin": ("latin", 5), "japanese": ("chinese", 5), "chinese": ("chinese", 5),
+            "korean": ("korean", 5), "cyrillic": ("cyrillic", 5), "thai": ("thai", 5),
+            "arabic": ("arabic", 3), "hindi": ("hindi", 3),
         }
-        
-        lang_info = lang_map.get(lang, lang_map["latin"])
-        target_folder = lang_info["folder"]
-        is_v3 = lang_info["ver"] == 3
-        
-        # Determinar ruta base para modelos (soporta ejecución normal y PyInstaller)
-        import sys
-        if getattr(sys, 'frozen', False):
-            base_dir = sys._MEIPASS
-        else:
-            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        
+        target_folder, ver = lang_map.get(lang, ("latin", 5))
+        base_dir = sys._MEIPASS if getattr(sys, "frozen", False) else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         models_root = os.path.join(base_dir, "models", "v5_ov")
         os.environ.setdefault("OV_CACHE_DIR", os.path.join(base_dir, ".ov_cache"))
-        
-        # Rutas de modelos específicos
-        rec_model_path = os.path.join(models_root, target_folder, "rec.xml")
-        rec_keys_path = os.path.join(models_root, target_folder, "dict.txt")
-        
-        # Detectores
-        det_model_path_v3 = os.path.join(models_root, "detection_v3", "det.xml")
-        
-        # LÓGICA INTELIGENTE:
-        # 1. Obtenemos el ancho de pantalla para saber con qué trabajamos.
-        import ctypes
+
         try:
             screen_w = ctypes.windll.user32.GetSystemMetrics(0)
         except Exception:
             screen_w = 1920
-            
+
         scale_val = float(self.config.get("image_scale", _scale_default()))
-        
-        # 2. Definimos PISOS de calidad según la escala seleccionada
-        if scale_val >= 2.0:    # Ultra
-            floor = 2560
-        elif scale_val >= 1.0:  # Nativa
-            floor = 1600
-        elif scale_val >= 0.75: # Alta
-            floor = 1280
-        else:                   # Media y Baja
-            floor = 960
- 
-        # 3. Calculamos el límite final:
+        floor = next((f for s, f in ((2.0, 2560), (1.0, 1600), (0.75, 1280)) if scale_val >= s), 960)
         det_limit = int(min(2560, max(floor, screen_w * scale_val)))
-        
-        logger.info("OCREngine: Lógica de Pisos activada -> Límite: %d (Res: %d, Escala: %.2f, Piso: %d)", 
-                    det_limit, screen_w, scale_val, floor)
 
-        ocr_kwargs = {
-            "det_device": device,
-            "rec_device": device,
-            "cls_device": device,
-            "use_cls": False,
-            "use_space_char": True,
-            "det_db_unclip_ratio": 2.0,
-            "det_limit_side_len": det_limit,
+        ocr_kwargs: dict = {
+            "det_device": device, "rec_device": device, "cls_device": device,
+            "use_cls": False, "use_space_char": True,
+            "det_db_unclip_ratio": 2.0, "det_limit_side_len": det_limit,
         }
+        det_v3 = os.path.join(models_root, "detection_v3", "det.xml")
+        if ver == 3 and os.path.exists(det_v3):
+            ocr_kwargs["det_model_path"] = det_v3
 
-        # Configurar Detector
-        if is_v3 and os.path.exists(det_model_path_v3):
-            ocr_kwargs["det_model_path"] = det_model_path_v3
-            logger.info("OCREngine: Usando detector v3 local [%s]", lang)
-        else:
-            logger.info("OCREngine: Usando detector interno de la librería (Mobile V4)")
+        rec_model = os.path.join(models_root, target_folder, "rec.xml")
+        rec_keys = os.path.join(models_root, target_folder, "dict.txt")
+        if os.path.exists(rec_model) and os.path.exists(rec_keys):
+            ocr_kwargs["rec_model_path"] = rec_model
+            ocr_kwargs["rec_keys_path"] = rec_keys
 
-        # Configurar Reconocedor
-        if os.path.exists(rec_model_path) and os.path.exists(rec_keys_path):
-            ocr_kwargs["rec_model_path"] = rec_model_path
-            ocr_kwargs["rec_keys_path"] = rec_keys_path
-            logger.info("OCREngine: Cargando modelo REC v%d [%s] de %s", lang_info["ver"], lang, target_folder)
-        else:
-            logger.warning("OCREngine: No se encontró el modelo REC local para [%s]. Se usará el del paquete.", lang)
-
-        logger.info("Inicializando RapidOCR (OpenVINO) — Dispositivo: %s", device)
-        
         try:
             self._ocr = RapidOCR(**ocr_kwargs)
-            dummy_img = np.zeros((64, 64, 3), dtype=np.uint8)
-            self._ocr(dummy_img)
-            logger.info("RapidOCR inicializado correctamente en %s", device)
+            self._ocr(np.zeros((64, 64, 3), dtype=np.uint8))
+            logger.info("RapidOCR inicializado en %s (det_limit=%d)", device, det_limit)
         except Exception as e:
-            logger.warning("Error inicializando en %s: %s. Reintentando en CPU...", device, e)
-            ocr_kwargs["det_device"] = "CPU"
-            ocr_kwargs["rec_device"] = "CPU"
-            ocr_kwargs["cls_device"] = "CPU"
-            try:
-                self._ocr = RapidOCR(**ocr_kwargs)
-                logger.info("RapidOCR inicializado correctamente en CPU (fallback)")
-            except Exception as e2:
-                logger.error("Error crítico inicializando RapidOCR: %s", e2)
-                raise
+            logger.warning("Error en %s (%s), reintentando en CPU...", device, e)
+            ocr_kwargs.update(det_device="CPU", rec_device="CPU", cls_device="CPU")
+            self._ocr = RapidOCR(**ocr_kwargs)
 
     def scan_image(self, image: np.ndarray) -> list[DetectedElement]:
         """

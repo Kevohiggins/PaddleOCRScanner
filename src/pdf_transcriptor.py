@@ -1,16 +1,43 @@
-import wx
+import concurrent.futures
 import os
+import re
 import threading
 import time
+from typing import Any, Callable, Literal, NotRequired, TypedDict, Union
+
+import cv2
 import fitz  # PyMuPDF
 import numpy as np
-import cv2
+import wx
 
+from config import load_config
+from layout_engine import LayoutEngine
 from ocr_engine import OCREngine
 from table_engine import TableEngine
-from layout_engine import LayoutEngine
-from config import load_config
 from translator import translator_instance
+
+
+class TextBlock(TypedDict):
+    type: Literal["text"]
+    content: str
+    translated_content: NotRequired[str]
+
+
+class TableBlock(TypedDict):
+    type: Literal["table"]
+    content: list[list[str]]
+    translated_content: NotRequired[list[list[str]]]
+
+
+Block = Union[TextBlock, TableBlock]
+
+
+class PageData(TypedDict):
+    page_num: int
+    blocks: list[Block]
+
+
+OutputType = Literal["txt", "docx", "xlsx"]
 
 # Estado por hilo para engines de OCR/Layout/Tabla.
 # RapidOCR/RapidLayout/RapidTable NO se comparten entre hilos: cada worker crea los suyos.
@@ -231,296 +258,244 @@ class TranscriptorFrame(wx.Frame):
         except Exception as e:
             self.Log(f"Error insertando tabla en Word: {e}")
 
-    def ProcessWorker(self, path):
-        import concurrent.futures
+def _apply_carry_over(pages: list[PageData]) -> None:
+    carry_over = ""
+    for page_data in pages:
+        if carry_over:
+            first_text = next((b for b in page_data["blocks"] if b["type"] == "text"), None)
+            if first_text and first_text["content"]:
+                join_char = " " if first_text["content"][0].islower() or first_text["content"][0] in ",;:" else "\n\n"
+                first_text["content"] = carry_over + join_char + first_text["content"]
+            else:
+                page_data["blocks"].insert(0, {"type": "text", "content": carry_over})
+            carry_over = ""
+
+        if not page_data["blocks"]:
+            continue
+        last_block = page_data["blocks"][-1]
+        if last_block["type"] == "text":
+            content = last_block["content"].strip()
+            if content and content[-1] not in ".!?:\"'”)]>":
+                matches = list(re.finditer(r'[.!?:]+(?=\s|$|\n)', content))
+                if matches:
+                    split_idx = matches[-1].end()
+                    carry_over = content[split_idx:].strip()
+                    last_block["content"] = content[:split_idx].strip()
+                else:
+                    carry_over = content
+                    page_data["blocks"].pop()
+
+    if carry_over and pages:
+        pages[-1]["blocks"].append({"type": "text", "content": carry_over})
+
+
+def _translate_page(p_data: PageData, eff_config: dict[str, Any]) -> PageData:
+    t_type = eff_config.get("translate_type", "online")
+    t_from = eff_config.get("translate_from", "en")
+    t_to = eff_config.get("translate_to", "es")
+    service = eff_config.get("translate_service", "google")
+    swap = eff_config.get("translate_swap", False)
+
+    text_blocks = [b for b in p_data["blocks"] if b["type"] == "text"]
+    if text_blocks:
+        combined = "\n\n===SPLIT===\n\n".join(b["content"] for b in text_blocks)
+        translated = translator_instance.translate(combined, t_from, t_to, translate_type=t_type, service=service, swap=swap)
+        parts = translated.split("\n\n===SPLIT===\n\n")
+        if len(parts) == len(text_blocks):
+            for b, part in zip(text_blocks, parts):
+                b["translated_content"] = part
+        else:
+            text_blocks[0]["translated_content"] = translated
+            for b in text_blocks[1:]:
+                b["translated_content"] = ""
+
+    for b in p_data["blocks"]:
+        if b["type"] == "table":
+            b["translated_content"] = [
+                [
+                    translator_instance.translate(cell, t_from, t_to, translate_type=t_type, service=service, swap=swap)
+                    if cell.strip() else ""
+                    for cell in row
+                ]
+                for row in b["content"]
+            ]
+    return p_data
+
+
+def _write_output(
+    pages: list[PageData],
+    output_path: str,
+    output_type: OutputType,
+    mode_idx: int,
+    total: int,
+    page_breaks: bool,
+    add_table_fn: Callable[[Any, list[list[str]]], None],
+) -> None:
+    word_doc = None
+    if output_type == "docx":
+        from docx import Document
+        word_doc = Document()
+
+    rows: list[Any] = []
+    for p_data in pages:
+        for b in p_data["blocks"]:
+            if b["type"] == "text":
+                orig = b["content"]
+                trans = b.get("translated_content", "")
+                final_text = orig if mode_idx == 0 else (trans if mode_idx == 1 else f"{orig}\n{trans}\n")
+                if output_type == "docx" and word_doc is not None:
+                    if mode_idx == 2:
+                        word_doc.add_paragraph(orig)
+                        word_doc.add_paragraph(trans)
+                        word_doc.add_paragraph("")
+                    else:
+                        word_doc.add_paragraph(final_text)
+                elif output_type == "xlsx":
+                    rows.append({"Pagina": p_data["page_num"], "Tipo": "Texto", "Contenido": final_text})
+                else:
+                    rows.append(final_text + "\n\n")
+            elif b["type"] == "table":
+                orig_t = b["content"]
+                trans_t = b.get("translated_content", [])
+                if mode_idx == 1:
+                    t_matrix = trans_t
+                elif mode_idx == 2 and trans_t:
+                    t_matrix = [
+                        [f"{cell}\n({trans_t[r][c] if r < len(trans_t) and c < len(trans_t[r]) else ''})" for c, cell in enumerate(row)]
+                        for r, row in enumerate(orig_t)
+                    ]
+                else:
+                    t_matrix = orig_t
+
+                if output_type == "docx" and word_doc is not None:
+                    add_table_fn(word_doc, t_matrix)
+                elif output_type == "xlsx":
+                    for row in t_matrix:
+                        rows.append({"Pagina": p_data["page_num"], "Tipo": "Tabla", "Contenido": " | ".join(row)})
+                else:
+                    rows.append(f"[TABLA PÁG {p_data['page_num']}]\n" + "\n".join(" | ".join(r) for r in t_matrix) + "\n")
+
+        if output_type == "docx" and word_doc is not None and p_data["page_num"] < total and page_breaks:
+            word_doc.add_page_break()
+
+    if output_type == "docx" and word_doc is not None:
+        word_doc.save(output_path)
+    elif output_type == "xlsx":
+        import pandas as pd
+        pd.DataFrame(rows).to_excel(output_path, index=False)
+    else:
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.writelines(rows)
+
+
+    def ProcessWorker(self, path: str) -> None:
         try:
-            mode_idx = self.cb_mode.GetSelection() # 0: Transcribe, 1: Translate, 2: Hybrid
-            
+            mode_idx = self.cb_mode.GetSelection()
             eff_config = self.config.get("global", {}).copy()
-            target_lang = eff_config.get("translate_to", "es")
             eff_config["translate_enabled"] = True
-            eff_config["translate_type"] = "online" if eff_config.get("translate_type", "disabled") == "disabled" else eff_config.get("translate_type", "online")
+            if eff_config.get("translate_type", "disabled") == "disabled":
+                eff_config["translate_type"] = "online"
 
             doc = fitz.open(path)
             total = len(doc)
-            self.Log(f"Archivo abierto: {os.path.basename(path)}")
-            self.Log(f"Total de páginas: {total}")
-            
-            output_type = "txt"
-            if self.rb_word.GetValue(): output_type = "docx"
-            elif self.rb_excel.GetValue(): output_type = "xlsx"
-            
-            output_path = os.path.join(os.path.dirname(path), os.path.splitext(os.path.basename(path))[0] + f"_procesado.{output_type}")
-            
-            word_doc = None
-            if output_type == "docx":
-                from docx import Document
-                word_doc = Document()
-            
-            extracted_pages = []
-            carry_over = ""
+            self.Log(f"Archivo abierto: {os.path.basename(path)}\nTotal de páginas: {total}")
 
-            # --- FASE 1: EXTRACCIÓN ---
-            self.Log("--- FASE 1: EXTRACCIÓN ---")
-            # Capturamos valores de la GUI antes de lanzar hilos (wx no es thread-safe)
+            output_type: OutputType = "docx" if self.rb_word.GetValue() else ("xlsx" if self.rb_excel.GetValue() else "txt")
+            base = os.path.splitext(os.path.basename(path))[0]
+            output_path = os.path.join(os.path.dirname(path), f"{base}_procesado.{output_type}")
+
             do_tables = self.chk_tables.GetValue()
             fast_ocr = self.chk_fast_ocr.GetValue()
+            page_breaks = self.chk_page_breaks.GetValue()
             scale = float(eff_config.get("image_scale", 0.5))
-            # Zoom de render según image_scale: evita renderizar a 2x/4x innecesarios.
-            # Efectiva = zoom * scale = max(1.0, scale) -> calidad >= página original.
             zoom = min(max(1.0, scale) / scale if scale > 0 else 2.0, 2.5)
             zoom_matrix = fitz.Matrix(zoom, zoom)
             parallel = max(1, int(eff_config.get("ocr_parallel_pages", 4)))
 
-            opened_worker_docs = []
-            worker_docs_lock = threading.Lock()
+            opened_docs: list[fitz.Document] = []
+            docs_lock = threading.Lock()
 
-            def _get_worker_doc():
+            def _get_doc() -> fitz.Document:
                 d = getattr(_worker_local, "fitz_doc", None)
                 if d is None or getattr(_worker_local, "fitz_path", None) != path:
                     d = fitz.open(path)
                     _worker_local.fitz_doc = d
                     _worker_local.fitz_path = path
-                    with worker_docs_lock:
-                        opened_worker_docs.append(d)
+                    with docs_lock:
+                        opened_docs.append(d)
                 return d
 
-            def extract_page(i, shared_doc=None):
+            def extract_page(i: int) -> PageData:
                 page_num = i + 1
-                page_data = {"page_num": page_num, "blocks": []}
-                doc_local = shared_doc if shared_doc is not None else _get_worker_doc()
-                try:
-                    page = doc_local.load_page(i)
-                    native_text = page.get_text("text").strip()
-                    if native_text and len(native_text) > 20:
-                        page_data["blocks"].append({"type": "text", "content": native_text})
-                        return page_data
-                    self.Log(f"Página {page_num}: Imagen detectada. OCR...")
-                    ocr = _get_worker_ocr(eff_config)
-                    if do_tables and not fast_ocr:
-                        layout = _get_worker_layout(eff_config)
-                        table = _get_worker_table(eff_config)
-                    pix = page.get_pixmap(matrix=zoom_matrix)
-                    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
-                    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR if pix.n == 3 else cv2.COLOR_RGBA2BGR)
-
-                    if fast_ocr:
-                        # Modo rápido: OCR de página completa en una sola pasada
-                        elements = ocr.scan_image(img)
-                        text_page = reconstruct_text(elements)
-                        if text_page.strip():
-                            page_data["blocks"].append({"type": "text", "content": text_page})
-                    elif do_tables:
-                        regions = layout.analyze_page(img)
-                        for reg in regions:
-                            x1, y1, x2, y2 = [int(v) for v in reg['bbox']]
-                            x1, y1 = max(0, x1), max(0, y1)
-                            x2, y2 = min(img.shape[1], x2), min(img.shape[0], y2)
-                            region_img = img[y1:y2, x1:x2]
-                            if region_img.size == 0: continue
-                            if reg['type'] == 'table':
-                                html = table.process_table_region(region_img)
-                                matrix = table.html_to_matrix(html)
-                                if matrix:
-                                    page_data["blocks"].append({"type": "table", "content": matrix})
-                            else:
-                                elements = ocr.scan_image(region_img)
-                                text_block = reconstruct_text(elements)
-                                if text_block.strip():
-                                    page_data["blocks"].append({"type": "text", "content": text_block})
-                    else:
-                        elements = ocr.scan_image(img)
-                        text_page = reconstruct_text(elements)
-                        if text_page.strip():
-                            page_data["blocks"].append({"type": "text", "content": text_page})
+                page_data: PageData = {"page_num": page_num, "blocks": []}
+                page = _get_doc().load_page(i)
+                native_text = page.get_text("text").strip()
+                if len(native_text) > 20:
+                    page_data["blocks"].append({"type": "text", "content": native_text})
                     return page_data
-                finally:
-                    pass
 
-            if parallel > 1 and total > 1:
-                self.Log(f"Extrayendo con hasta {parallel} páginas en paralelo...")
-                results = [None] * total
-                completed = 0
-                try:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as executor:
-                        futures = {executor.submit(extract_page, i): i for i in range(total)}
-                        for future in concurrent.futures.as_completed(futures):
-                            i = futures[future]
-                            results[i] = future.result()
-                            completed += 1
-                            wx.CallAfter(self.gauge.SetValue, int((completed / total) * 100))
-                finally:
-                    for wd in opened_worker_docs:
-                        try:
-                            wd.close()
-                        except Exception:
-                            pass
-                extracted_pages = results
-            else:
-                self.Log("Extrayendo páginas secuencialmente...")
-                for i in range(total):
-                    wx.CallAfter(self.gauge.SetValue, int(((i + 1) / total) * 100))
-                    extracted_pages.append(extract_page(i, shared_doc=doc))
+                self.Log(f"Página {page_num}: Imagen detectada. OCR...")
+                ocr = _get_worker_ocr(eff_config)
+                pix = page.get_pixmap(matrix=zoom_matrix)
+                raw = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
+                img = cv2.cvtColor(raw, cv2.COLOR_RGB2BGR if pix.n == 3 else cv2.COLOR_RGBA2BGR)
 
-            extracted_pages.sort(key=lambda p: p["page_num"])
+                if do_tables and not fast_ocr:
+                    layout = _get_worker_layout(eff_config)
+                    table = _get_worker_table(eff_config)
+                    for reg in layout.analyze_page(img):
+                        x1, y1, x2, y2 = (max(0, int(reg["bbox"][0])), max(0, int(reg["bbox"][1])), min(img.shape[1], int(reg["bbox"][2])), min(img.shape[0], int(reg["bbox"][3])))
+                        region_img = img[y1:y2, x1:x2]
+                        if region_img.size == 0:
+                            continue
+                        if reg["type"] == "table":
+                            matrix = table.html_to_matrix(table.process_table_region(region_img))
+                            if matrix:
+                                page_data["blocks"].append({"type": "table", "content": matrix})
+                        else:
+                            text_block = reconstruct_text(ocr.scan_image(region_img))
+                            if text_block.strip():
+                                page_data["blocks"].append({"type": "text", "content": text_block})
+                else:
+                    text_page = reconstruct_text(ocr.scan_image(img))
+                    if text_page.strip():
+                        page_data["blocks"].append({"type": "text", "content": text_page})
+                return page_data
 
-            # Carry-over: post-proceso secuencial (depende de la página anterior)
-            for page_data in extracted_pages:
-                # Procesar carry over de la página anterior
-                if carry_over:
-                    first_text = next((b for b in page_data["blocks"] if b["type"] == "text"), None)
-                    if first_text and first_text["content"]:
-                        join_char = " " if first_text["content"][0].islower() or first_text["content"][0] in ",;:" else "\n\n"
-                        first_text["content"] = carry_over + join_char + first_text["content"]
-                    else:
-                        page_data["blocks"].insert(0, {"type": "text", "content": carry_over})
-                    carry_over = ""
+            self.Log(f"--- FASE 1: EXTRACCIÓN ({parallel} hilos) ---")
+            extracted_pages: list[PageData] = [None] * total  # type: ignore[list-item]
+            completed = 0
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(parallel, max(1, total))) as executor:
+                    futures = {executor.submit(extract_page, i): i for i in range(total)}
+                    for future in concurrent.futures.as_completed(futures):
+                        extracted_pages[futures[future]] = future.result()
+                        completed += 1
+                        wx.CallAfter(self.gauge.SetValue, int((completed / total) * 100))
+            finally:
+                for wd in opened_docs:
+                    try:
+                        wd.close()
+                    except Exception:
+                        pass
+                doc.close()
 
-                # Evaluar si la página actual quedó cortada (solo miramos el último bloque si es de texto)
-                if page_data["blocks"]:
-                    last_block = page_data["blocks"][-1]
-                    if last_block["type"] == "text":
-                        content = last_block["content"].strip()
-                        if content and not content[-1] in ".!?:\"'”)]>":
-                            import re
-                            matches = list(re.finditer(r'[.!?:]+(?=\s|$|\n)', content))
-                            if matches:
-                                split_idx = matches[-1].end()
-                                carry_over = content[split_idx:].strip()
-                                last_block["content"] = content[:split_idx].strip()
-                            else:
-                                carry_over = content
-                                page_data["blocks"].pop()
+            _apply_carry_over(extracted_pages)
 
-            # Si sobró algo en la última página, lo devolvemos
-            if carry_over and extracted_pages:
-                extracted_pages[-1]["blocks"].append({"type": "text", "content": carry_over})
-
-            # --- FASE 2: TRADUCCIÓN ---
             if mode_idx in (1, 2):
                 self.Log("--- FASE 2: TRADUCCIÓN ---")
                 wx.CallAfter(self.gauge.SetValue, 0)
-                
-                t_type = eff_config.get("translate_type", "online")
-                t_from = eff_config.get("translate_from", "en")
-                t_to = eff_config.get("translate_to", "es")
-                service = eff_config.get("translate_service", "google")
-                swap = eff_config.get("translate_swap", False)
-                parallel_pages = int(eff_config.get("translate_parallel_pages", 5))
-                
-                def translate_page(p_data):
-                    # Unir todos los bloques de texto de la página
-                    text_blocks = [b for b in p_data["blocks"] if b["type"] == "text"]
-                    if text_blocks:
-                        combined_text = "\n\n===SPLIT===\n\n".join([b["content"] for b in text_blocks])
-                        translated_text = translator_instance.translate(combined_text, t_from, t_to, translate_type=t_type, service=service, swap=swap)
-                        translated_parts = translated_text.split("\n\n===SPLIT===\n\n")
-                        
-                        # Asignar de vuelta (fallback si falla el split)
-                        if len(translated_parts) == len(text_blocks):
-                            for idx, b in enumerate(text_blocks):
-                                b["translated_content"] = translated_parts[idx]
-                        else:
-                            text_blocks[0]["translated_content"] = translated_text
-                            for b in text_blocks[1:]: b["translated_content"] = ""
-                    
-                    # Traducir tablas (por celda)
-                    for b in p_data["blocks"]:
-                        if b["type"] == "table":
-                            t_matrix = []
-                            for row in b["content"]:
-                                t_row = []
-                                for cell in row:
-                                    if cell.strip():
-                                        t_cell = translator_instance.translate(cell, t_from, t_to, translate_type=t_type, service=service, swap=swap)
-                                        t_row.append(t_cell)
-                                    else:
-                                        t_row.append("")
-                                t_matrix.append(t_row)
-                            b["translated_content"] = t_matrix
-                            
-                    return p_data
+                t_parallel = max(1, int(eff_config.get("translate_parallel_pages", 5)))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(t_parallel, max(1, total))) as executor:
+                    t_futures = [executor.submit(_translate_page, p, eff_config) for p in extracted_pages]
+                    for i, future in enumerate(t_futures):
+                        extracted_pages[i] = future.result()
+                        wx.CallAfter(self.gauge.SetValue, int(((i + 1) / total) * 100))
 
-                if parallel_pages > 1:
-                    self.Log(f"Traduciendo con {parallel_pages} páginas en paralelo...")
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel_pages) as executor:
-                        futures = [executor.submit(translate_page, p) for p in extracted_pages]
-                        for i, future in enumerate(futures):
-                            extracted_pages[i] = future.result()
-                            wx.CallAfter(self.gauge.SetValue, int(((i+1)/total)*100))
-                else:
-                    self.Log("Traduciendo páginas secuencialmente...")
-                    for i, p in enumerate(extracted_pages):
-                        extracted_pages[i] = translate_page(p)
-                        wx.CallAfter(self.gauge.SetValue, int(((i+1)/total)*100))
-
-            # --- FASE 3: ARMADO DEL ARCHIVO ---
             self.Log("--- FASE 3: ARMADO DE ARCHIVO ---")
-            all_text_data = []
-            
-            for p_data in extracted_pages:
-                for b in p_data["blocks"]:
-                    original = b["content"]
-                    translated = b.get("translated_content", "")
-                    
-                    if b["type"] == "text":
-                        if mode_idx == 0:
-                            final_text = original
-                        elif mode_idx == 1:
-                            final_text = translated
-                        elif mode_idx == 2:
-                            final_text = f"{original}\n{translated}\n"
-                            
-                        if output_type == "docx":
-                            if mode_idx == 2:
-                                word_doc.add_paragraph(original)
-                                pg_trans = word_doc.add_paragraph(translated)
-                                # italic formating if needed
-                                word_doc.add_paragraph("")
-                            else:
-                                word_doc.add_paragraph(final_text)
-                        elif output_type == "xlsx":
-                            all_text_data.append({"Pagina": p_data["page_num"], "Tipo": "Texto", "Contenido": final_text})
-                        else:
-                            all_text_data.append(final_text + "\n\n")
-                            
-                    elif b["type"] == "table":
-                        t_matrix = translated if mode_idx == 1 else original
-                        # Híbrido en tablas: original + (traducido)
-                        if mode_idx == 2 and translated:
-                            t_matrix = []
-                            for r_idx, row in enumerate(original):
-                                new_row = []
-                                for c_idx, cell in enumerate(row):
-                                    t_c = translated[r_idx][c_idx] if r_idx < len(translated) and c_idx < len(translated[r_idx]) else ""
-                                    new_row.append(f"{cell}\n({t_c})")
-                                t_matrix.append(new_row)
-                                
-                        if output_type == "docx":
-                            self.AddTableToDoc(word_doc, t_matrix)
-                        elif output_type == "xlsx":
-                            for row in t_matrix:
-                                all_text_data.append({"Pagina": p_data["page_num"], "Tipo": "Tabla", "Contenido": " | ".join(row)})
-                        else:
-                            table_str = "\n".join([" | ".join(row) for row in t_matrix])
-                            all_text_data.append(f"[TABLA PÁG {p_data['page_num']}]\n{table_str}\n")
-                            
-                if output_type == "docx" and p_data["page_num"] < total and self.chk_page_breaks.GetValue():
-                    word_doc.add_page_break()
-
-            self.Log("Guardando resultados...")
-            if output_type == "docx":
-                word_doc.save(output_path)
-            elif output_type == "xlsx":
-                import pandas as pd
-                pd.DataFrame(all_text_data).to_excel(output_path, index=False)
-            else:
-                with open(output_path, "w", encoding="utf-8") as f:
-                    f.writelines(all_text_data)
-
+            _write_output(extracted_pages, output_path, output_type, mode_idx, total, page_breaks, self.AddTableToDoc)
             self.Log(f"¡ÉXITO! Archivo guardado en: {output_path}")
             wx.CallAfter(wx.MessageBox, "El documento ha sido procesado con éxito.", "Finalizado", wx.OK | wx.ICON_INFORMATION)
-            
         except Exception as e:
             self.Log(f"ERROR CRÍTICO: {e}")
             import traceback
