@@ -11,7 +11,7 @@ def get_base_path():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CONFIG_FILE = os.path.join(get_base_path(), "config.json")
-VERSION = "2.1"
+VERSION = "2.2"
 
 DEFAULT_CONFIG = {
     "global": {
@@ -23,7 +23,7 @@ DEFAULT_CONFIG = {
         "hotkey_screen": "ctrl+alt+s",
         "hotkey_window": "ctrl+alt+w",
         "hotkey_config": "ctrl+alt+c",
-        "hotkey_quit": "ctrl+alt+q",
+        "hotkey_quit": "ctrl+alt+f4",
         "hotkey_pdf": "ctrl+alt+p",
         "row_tolerance": 20,
         "dynamic_interval": 1.0,
@@ -44,8 +44,8 @@ DEFAULT_CONFIG = {
         "key_double": "shift+enter",
         "key_right": "apps",
         "key_exit": "esc",
-        "key_word_next": "ctrl+right",
-        "key_word_prev": "ctrl+left",
+        "key_word_next": "right",
+        "key_word_prev": "left",
         "translate_enabled": False,
         "translate_to": "es",
         "translate_from": "en",
@@ -60,8 +60,6 @@ DEFAULT_CONFIG = {
         "shadow_burst_count": 4,
         "key_first": "home",
         "key_last": "end",
-        "key_skip_next": "right",
-        "key_skip_prev": "left",
         "hotkey_manual": "ctrl+alt+f1",
         "auto_rescan_after_click": False,
         "auto_rescan_delay": 5,
