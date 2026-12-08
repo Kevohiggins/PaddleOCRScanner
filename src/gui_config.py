@@ -236,6 +236,7 @@ class ConfigWindow(wx.Dialog):
         grid.Add(self.auto_rescan_periodic, 1, wx.EXPAND)
         
         self.auto_rescan_delay = self._add_spin(self.tab_ocr, grid, "Espera para reescaneo (décimas):", 1, 100)
+        self.auto_rescan_interval = self._add_spin(self.tab_ocr, grid, "Intervalo reescaneo periódico (seg):", 1, 60)
         
         sizer.Add(grid, 1, wx.EXPAND | wx.ALL, 20)
         self.tab_ocr.SetSizer(sizer)
@@ -499,6 +500,7 @@ class ConfigWindow(wx.Dialog):
         self.auto_rescan.SetValue(c.get("auto_rescan_after_click", False))
         self.auto_rescan_periodic.SetValue(c.get("auto_rescan_periodic", False))
         self.auto_rescan_delay.SetValue(int(c.get("auto_rescan_delay", 5)))
+        self.auto_rescan_interval.SetValue(int(c.get("auto_rescan_interval", 3)))
         self.dyn_target.SetSelection(0 if c.get("dynamic_target", "screen") == "screen" else 1)
         self.dyn_interval.SetValue(int(c.get("dynamic_interval", 1.0) * 10))
         sens_val = int(c.get("dynamic_sensitivity", 50))
@@ -543,6 +545,7 @@ class ConfigWindow(wx.Dialog):
         self.temp_config["auto_rescan_after_click"] = self.auto_rescan.GetValue()
         self.temp_config["auto_rescan_periodic"] = self.auto_rescan_periodic.GetValue()
         self.temp_config["auto_rescan_delay"] = self.auto_rescan_delay.GetValue()
+        self.temp_config["auto_rescan_interval"] = self.auto_rescan_interval.GetValue()
         self.temp_config["dynamic_target"] = "screen" if self.dyn_target.GetSelection() == 0 else "window"
         self.temp_config["dynamic_interval"] = self.dyn_interval.GetValue() / 10.0
         s_vals = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
