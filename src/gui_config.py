@@ -232,6 +232,8 @@ class ConfigWindow(wx.Dialog):
         grid.Add(wx.StaticText(self.tab_ocr, label="Reescanear tras click:"), 0, wx.ALIGN_CENTER_VERTICAL)
         self.auto_rescan = wx.CheckBox(self.tab_ocr, label="Activar reescaneo automático")
         grid.Add(self.auto_rescan, 1, wx.EXPAND)
+        self.auto_rescan_periodic = wx.CheckBox(self.tab_ocr, label="Reescaneo periódico en navegación (solo si cambia la pantalla)")
+        grid.Add(self.auto_rescan_periodic, 1, wx.EXPAND)
         
         self.auto_rescan_delay = self._add_spin(self.tab_ocr, grid, "Espera para reescaneo (décimas):", 1, 100)
         
@@ -495,6 +497,7 @@ class ConfigWindow(wx.Dialog):
         self.use_binarization.SetValue(c.get("use_binarization", False))
         self.use_dilation.SetValue(c.get("use_dilation", False))
         self.auto_rescan.SetValue(c.get("auto_rescan_after_click", False))
+        self.auto_rescan_periodic.SetValue(c.get("auto_rescan_periodic", False))
         self.auto_rescan_delay.SetValue(int(c.get("auto_rescan_delay", 5)))
         self.dyn_target.SetSelection(0 if c.get("dynamic_target", "screen") == "screen" else 1)
         self.dyn_interval.SetValue(int(c.get("dynamic_interval", 1.0) * 10))
@@ -538,6 +541,7 @@ class ConfigWindow(wx.Dialog):
         self.temp_config["use_binarization"] = self.use_binarization.GetValue()
         self.temp_config["use_dilation"] = self.use_dilation.GetValue()
         self.temp_config["auto_rescan_after_click"] = self.auto_rescan.GetValue()
+        self.temp_config["auto_rescan_periodic"] = self.auto_rescan_periodic.GetValue()
         self.temp_config["auto_rescan_delay"] = self.auto_rescan_delay.GetValue()
         self.temp_config["dynamic_target"] = "screen" if self.dyn_target.GetSelection() == 0 else "window"
         self.temp_config["dynamic_interval"] = self.dyn_interval.GetValue() / 10.0
